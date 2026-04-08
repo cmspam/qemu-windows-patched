@@ -1,0 +1,361 @@
+From 0043cd4bd4fdca4b2f6a756b68f1f41b080ac649 Mon Sep 17 00:00:00 2001
+From: Charles Miller <charlesmiller@localhost>
+Date: Mon, 6 Apr 2026 19:46:22 +0900
+Subject: [PATCH] target/i386: Add WHPX support for -cpu host and CPUID
+ passthrough
+
+The WHPX accelerator was missing several pieces needed for -cpu host
+to work:
+
+1. No cpu_target_realize callback - Unlike KVM and HVF which both set
+   acc->cpu_target_realize, WHPX only set cpu_instance_init. This meant
+   host CPU features were never properly realized.
+
+2. No CPUID feature querying - x86_cpu_get_supported_feature_word()
+   returned ~0 (all bits set) for WHPX, enabling CPU features the host
+   doesn't actually support. Now queries host CPUID directly, matching
+   how crosvm handles WHPX.
+
+3. No CPUID exit handling - WHPX never intercepted CPUID instructions
+   despite a comment saying "Register for MSR and CPUID exits". Now
+   enables X64CpuidExit and handles WHvRunVpExitReasonX64Cpuid by
+   returning the hypervisor's default results to the guest.
+
+4. Missing XSAVE initialization - XSAVE extended save area offsets
+   were never populated from host CPUID leaf 0xd, causing issues with
+   extended state management.
+
+5. Missing CPUID level initialization - cpuid_min_level, cpuid_min_xlevel,
+   and cpuid_min_xlevel2 were never set, limiting the CPUID leaves
+   exposed to the guest.
+
+These changes enable -cpu host on WHPX, properly passing through the
+host CPU model, features, and CPUID information to the guest. This is
+particularly important for hybrid CPUs (e.g., Intel Panther Lake with
+P-cores and E-cores) where the previous workaround of using -cpu qemu64
+did not expose the correct CPU topology or features.
+
+Tested on Intel Core Ultra X7 358H (Panther Lake) with Windows 11 WHPX:
+- -cpu host -smp 1: boots successfully
+- -cpu host -smp 4: boots successfully
+- -cpu host -smp 8: boots successfully
+- Guest correctly identifies CPU as "Intel Core Ultra X7 358H"
+- Full host CPU feature flags passed through (AVX2, AVX-VNNI, etc.)
+
+Signed-off-by: Charles Miller <charlesmiller@localhost>
+
+Co-Authored-By: Claude Opus 4.6 (1M context) <noreply@anthropic.com>
+---
+ accel/whpx/whpx-common.c     |   2 +
+ include/system/whpx-all.h    |   3 +
+ include/system/whpx.h        |   3 +
+ target/i386/cpu.c            |  15 ++++-
+ target/i386/whpx/meson.build |   1 +
+ target/i386/whpx/whpx-all.c  |  53 +++++++++++++++---
+ target/i386/whpx/whpx-cpu.c  | 104 +++++++++++++++++++++++++++++++++++
+ 7 files changed, 173 insertions(+), 8 deletions(-)
+ create mode 100644 target/i386/whpx/whpx-cpu.c
+
+diff --git a/accel/whpx/whpx-common.c b/accel/whpx/whpx-common.c
+index b813a5d..47c4ac1 100644
+--- a/accel/whpx/whpx-common.c
++++ b/accel/whpx/whpx-common.c
+@@ -24,6 +24,7 @@
+ #include "qapi/qapi-types-common.h"
+ #include "qapi/qapi-visit-common.h"
+ #include "migration/blocker.h"
++#include "host-cpu.h"
+ #include "accel/accel-cpu-target.h"
+ #include <winerror.h>
+ 
+@@ -509,6 +510,7 @@ static void whpx_cpu_accel_class_init(ObjectClass *oc, const void *data)
+ {
+     AccelCPUClass *acc = ACCEL_CPU_CLASS(oc);
+ 
++    acc->cpu_target_realize = host_cpu_realizefn;
+     acc->cpu_instance_init = whpx_cpu_instance_init;
+ }
+ 
+diff --git a/include/system/whpx-all.h b/include/system/whpx-all.h
+index 2cbea71..e20d519 100644
+--- a/include/system/whpx-all.h
++++ b/include/system/whpx-all.h
+@@ -4,6 +4,9 @@
+ 
+ #include "system/whpx-accel-ops.h"
+ 
++struct whpx_breakpoint_collection;
++struct whpx_breakpoints;
++
+ /* Called by whpx-common */
+ int whpx_vcpu_run(CPUState *cpu);
+ void whpx_get_registers(CPUState *cpu, WHPXStateLevel level);
+diff --git a/include/system/whpx.h b/include/system/whpx.h
+index 4217a27..964bf3c 100644
+--- a/include/system/whpx.h
++++ b/include/system/whpx.h
+@@ -28,6 +28,9 @@ extern bool whpx_allowed;
+ extern bool whpx_irqchip_in_kernel;
+ #define whpx_enabled() (whpx_allowed)
+ #define whpx_irqchip_in_kernel() (whpx_irqchip_in_kernel)
++
++uint32_t whpx_get_supported_cpuid(uint32_t func, uint32_t idx, int reg);
++
+ #else /* !CONFIG_WHPX_IS_POSSIBLE */
+ #define whpx_enabled() 0
+ #define whpx_irqchip_in_kernel() (0)
+diff --git a/target/i386/cpu.c b/target/i386/cpu.c
+index c6fd1dc..4db4806 100644
+--- a/target/i386/cpu.c
++++ b/target/i386/cpu.c
+@@ -26,6 +26,7 @@
+ #include "tcg/helper-tcg.h"
+ #include "exec/translation-block.h"
+ #include "system/hvf.h"
++#include "system/whpx.h"
+ #include "hvf/hvf-i386.h"
+ #include "kvm/kvm_i386.h"
+ #include "kvm/tdx.h"
+@@ -8087,6 +8088,13 @@ uint64_t x86_cpu_get_supported_feature_word(X86CPU *cpu, FeatureWord w)
+         r = hvf_get_supported_cpuid(wi->cpuid.eax,
+                                     wi->cpuid.ecx,
+                                     wi->cpuid.reg);
++    } else if (whpx_enabled()) {
++        if (wi->type != CPUID_FEATURE_WORD) {
++            return 0;
++        }
++        r = whpx_get_supported_cpuid(wi->cpuid.eax,
++                                     wi->cpuid.ecx,
++                                     wi->cpuid.reg);
+     } else if (tcg_enabled() || qtest_enabled()) {
+         r = wi->tcg_features;
+     } else {
+@@ -8168,6 +8176,11 @@ static void x86_cpu_get_supported_cpuid(uint32_t func, uint32_t index,
+         *ebx = hvf_get_supported_cpuid(func, index, R_EBX);
+         *ecx = hvf_get_supported_cpuid(func, index, R_ECX);
+         *edx = hvf_get_supported_cpuid(func, index, R_EDX);
++    } else if (whpx_enabled()) {
++        *eax = whpx_get_supported_cpuid(func, index, R_EAX);
++        *ebx = whpx_get_supported_cpuid(func, index, R_EBX);
++        *ecx = whpx_get_supported_cpuid(func, index, R_ECX);
++        *edx = whpx_get_supported_cpuid(func, index, R_EDX);
+     } else {
+         *eax = 0;
+         *ebx = 0;
+@@ -10003,7 +10016,7 @@ static void x86_cpu_realizefn(DeviceState *dev, Error **errp)
+ 
+     if (xcc->host_cpuid_required && !accel_uses_host_cpuid()) {
+         g_autofree char *name = x86_cpu_class_get_model_name(xcc);
+-        error_setg(&local_err, "CPU model '%s' requires KVM or HVF", name);
++        error_setg(&local_err, "CPU model '%s' requires KVM, HVF, or WHPX", name);
+         goto out;
+     }
+ 
+diff --git a/target/i386/whpx/meson.build b/target/i386/whpx/meson.build
+index c3aaaff..6d2839b 100644
+--- a/target/i386/whpx/meson.build
++++ b/target/i386/whpx/meson.build
+@@ -1,4 +1,5 @@
+ i386_system_ss.add(when: 'CONFIG_WHPX', if_true: files(
+   'whpx-all.c',
+   'whpx-apic.c',
++  'whpx-cpu.c',
+ ))
+diff --git a/target/i386/whpx/whpx-all.c b/target/i386/whpx/whpx-all.c
+index e56ae2b..77cd68c 100644
+--- a/target/i386/whpx/whpx-all.c
++++ b/target/i386/whpx/whpx-all.c
+@@ -1082,6 +1082,7 @@ HRESULT whpx_set_exception_exit_bitmap(UINT64 exceptions)
+     /* Register for MSR and CPUID exits */
+     memset(&prop, 0, sizeof(WHV_PARTITION_PROPERTY));
+     prop.ExtendedVmExits.X64MsrExit = 1;
++    prop.ExtendedVmExits.X64CpuidExit = 1;
+     if (exceptions != 0) {
+         prop.ExtendedVmExits.ExceptionExit = 1;
+     }
+@@ -1893,6 +1894,50 @@ int whpx_vcpu_run(CPUState *cpu)
+                 ret = 1;
+             }
+             break;
++        case WHvRunVpExitReasonX64Cpuid: {
++            WHV_REGISTER_VALUE reg_values[5] = {0};
++            WHV_REGISTER_NAME reg_names[5];
++            UINT32 reg_count = 0;
++
++            /*
++             * Use the default CPUID results provided by WHPX. These
++             * reflect the host CPU filtered through the hypervisor.
++             * For most leaves this is correct. Specific leaves can be
++             * overridden here if needed (e.g., topology adjustments).
++             */
++            reg_values[reg_count].Reg64 =
++                vcpu->exit_ctx.CpuidAccess.DefaultResultRax;
++            reg_names[reg_count++] = WHvX64RegisterRax;
++
++            reg_values[reg_count].Reg64 =
++                vcpu->exit_ctx.CpuidAccess.DefaultResultRbx;
++            reg_names[reg_count++] = WHvX64RegisterRbx;
++
++            reg_values[reg_count].Reg64 =
++                vcpu->exit_ctx.CpuidAccess.DefaultResultRcx;
++            reg_names[reg_count++] = WHvX64RegisterRcx;
++
++            reg_values[reg_count].Reg64 =
++                vcpu->exit_ctx.CpuidAccess.DefaultResultRdx;
++            reg_names[reg_count++] = WHvX64RegisterRdx;
++
++            /* Advance RIP past the CPUID instruction */
++            reg_values[reg_count].Reg64 =
++                vcpu->exit_ctx.VpContext.Rip +
++                vcpu->exit_ctx.VpContext.InstructionLength;
++            reg_names[reg_count++] = WHvX64RegisterRip;
++
++            hr = whp_dispatch.WHvSetVirtualProcessorRegisters(
++                whpx->partition, cpu->cpu_index,
++                reg_names, reg_count, reg_values);
++
++            if (FAILED(hr)) {
++                error_report("WHPX: Failed to set CPUID result "
++                             "registers, hr=%08lx", hr);
++            }
++            ret = 0;
++            break;
++        }
+         case WHvRunVpExitReasonX64MsrAccess: {
+             WHV_REGISTER_VALUE reg_values[3] = {0};
+             WHV_REGISTER_NAME reg_names[3];
+@@ -2113,13 +2158,6 @@ error:
+     return ret;
+ }
+ 
+-void whpx_cpu_instance_init(CPUState *cs)
+-{
+-    X86CPU *cpu = X86_CPU(cs);
+-
+-    host_cpu_instance_init(cpu);
+-}
+-
+ /*
+  * Partition support
+  */
+@@ -2354,6 +2392,7 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
+     /* Register for MSR and CPUID exits */
+     memset(&prop, 0, sizeof(WHV_PARTITION_PROPERTY));
+     prop.ExtendedVmExits.X64MsrExit = 1;
++    prop.ExtendedVmExits.X64CpuidExit = 1;
+ 
+     hr = whp_dispatch.WHvSetPartitionProperty(
+             whpx->partition,
+diff --git a/target/i386/whpx/whpx-cpu.c b/target/i386/whpx/whpx-cpu.c
+new file mode 100644
+index 0000000..fdfd9a0
+--- /dev/null
++++ b/target/i386/whpx/whpx-cpu.c
+@@ -0,0 +1,104 @@
++/*
++ * x86 WHPX CPU type initialization
++ *
++ * Copyright 2024 QEMU Contributors
++ *
++ * This work is licensed under the terms of the GNU GPL, version 2 or later.
++ * See the COPYING file in the top-level directory.
++ */
++
++#include "qemu/osdep.h"
++#include "cpu.h"
++#include "host-cpu.h"
++#include "qapi/error.h"
++#include "system/system.h"
++#include "hw/core/boards.h"
++#include "system/whpx.h"
++#include <winerror.h>
++#include "system/whpx-all.h"
++#include "accel/accel-cpu-target.h"
++
++/*
++ * Query supported CPUID values for WHPX.
++ *
++ * WHPX does not provide a CPUID query API like KVM's
++ * KVM_GET_SUPPORTED_CPUID. Instead, we read CPUID directly from
++ * the host, which is what the hypervisor will expose to the guest
++ * (modulo features it explicitly hides). This matches how crosvm
++ * handles WHPX CPUID.
++ */
++uint32_t whpx_get_supported_cpuid(uint32_t func, uint32_t idx,
++                                  int reg)
++{
++    uint32_t eax, ebx, ecx, edx;
++
++    host_cpuid(func, idx, &eax, &ebx, &ecx, &edx);
++
++    switch (reg) {
++    case R_EAX:
++        return eax;
++    case R_EBX:
++        return ebx;
++    case R_ECX:
++        return ecx;
++    case R_EDX:
++        return edx;
++    default:
++        return 0;
++    }
++}
++
++static void whpx_cpu_max_instance_init(X86CPU *cpu)
++{
++    CPUX86State *env = &cpu->env;
++
++    env->cpuid_min_level =
++        whpx_get_supported_cpuid(0x0, 0, R_EAX);
++    env->cpuid_min_xlevel =
++        whpx_get_supported_cpuid(0x80000000, 0, R_EAX);
++    env->cpuid_min_xlevel2 =
++        whpx_get_supported_cpuid(0xC0000000, 0, R_EAX);
++}
++
++static void whpx_cpu_xsave_init(void)
++{
++    static bool first = true;
++    uint32_t eax, ebx, ecx, edx;
++    int i;
++
++    if (!first) {
++        return;
++    }
++    first = false;
++
++    /* x87 and SSE states are in the legacy region of the XSAVE area. */
++    x86_ext_save_areas[XSTATE_FP_BIT].offset = 0;
++    x86_ext_save_areas[XSTATE_SSE_BIT].offset = 0;
++
++    for (i = XSTATE_SSE_BIT + 1; i < XSAVE_STATE_AREA_COUNT; i++) {
++        ExtSaveArea *esa = &x86_ext_save_areas[i];
++
++        if (esa->size) {
++            host_cpuid(0xd, i, &eax, &ebx, &ecx, &edx);
++            if (eax != 0) {
++                assert(esa->size == eax);
++                esa->offset = ebx;
++                esa->ecx = ecx;
++            }
++        }
++    }
++}
++
++void whpx_cpu_instance_init(CPUState *cs)
++{
++    X86CPU *cpu = X86_CPU(cs);
++    X86CPUClass *xcc = X86_CPU_GET_CLASS(cpu);
++
++    host_cpu_instance_init(cpu);
++
++    if (xcc->max_features) {
++        whpx_cpu_max_instance_init(cpu);
++    }
++
++    whpx_cpu_xsave_init();
++}
+-- 
+2.53.0.windows.2
+
